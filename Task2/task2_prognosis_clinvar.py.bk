@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+import os, sys, json, pickle, argparse
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import TensorDataset, DataLoader
+from sklearn.preprocessing import StandardScaler
+from torch import amp
+
+# -------------------------
+# Device / import path
+# -------------------------
+sys.path.append(os.path.abspath('/Data/Juan/HECKTOR/HECKTOR2025/Task2/tab-transformer-pytorch'))
+device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+torch.backends.cudnn.benchmark = True
+if hasattr(torch, "set_float32_matmul_precision"):
+    torch.set_float32_matmul_precision("high")
+
+
+# -------------------------
+# Model
+# -------------------------
+class SurvivalModelClinical(nn.Module):
+    def __init__(self, categories, num_continuous, dim=192, depth=6, heads=8, attn_dropout=0.1, ff_dropout=0.1):
+        super().__init__()
+        from tab_transformer_pytorch import FTTransformer
+        self.ft = FTTransformer(
+            categories=categories,
+            num_continuous=num_continuous,
+            dim=dim,
+            depth=depth,
+            heads=heads,
+            attn_dropout=attn_dropout,
+            ff_dropout=ff_dropout
+        )
+        self.head = nn.Linear(dim, 1)
+
+    def forward(self, x_cat, x_num, return_embedding=False):
+        z = self.ft(x_cat, x_num, return_embedding=True)  # [B, dim]
+        risk = self.head(z).squeeze(-1)
+        if return_embedding:
+            return risk, z
+        return risk
+
+
+# -------------------------
+# Losses
+# -------------------------
+class DeepHitLoss(nn.Module):
+    def __init__(self, ranking_weight=0.2, ranking_scale=1.0):
+        super().__init__()
+        self.ranking_weight = ranking_weight
+        self.ranking_scale = ranking_scale
+
+    def forward(self, risk_scores, survival_times, event_indicators):
+        orig_dtype = risk_scores.dtype
+        rs = risk_scores.float().view(-1)
+        t = survival_times.float().view(-1)
+        e = event_indicators.float().view(-1)
+
+        if e.sum() == 0:
+            return torch.tensor(0.01, device=rs.device).to(orig_dtype)
+
+        order = torch.argsort(t)  # increasing time
+        rs_ord = rs[order]
+        e_ord = e[order] > 0.5
+
+        rev_lse = torch.logcumsumexp(rs_ord.flip(0), dim=0)
+        lse_sfx = rev_lse.flip(0)
+
+        if e_ord.any():
+            ll = (rs_ord[e_ord] - lse_sfx[e_ord]).mean()
+            likelihood_loss = -ll
+        else:
+            likelihood_loss = rs.new_zeros(())
+
+        ti = t[:, None]; tj = t[None, :]
+        ei = e[:, None]; ej = e[None, :]
+
+        mask1 = (ei == 1) & (ti < tj)
+        mask2 = (ej == 1) & (tj < ti)
+
+        if mask1.any() or mask2.any():
+            diff = rs[None, :] - rs[:, None]
+            r1 = torch.exp(self.ranking_scale * diff)[mask1].sum() if mask1.any() else rs.new_zeros(())
+            r2 = torch.exp(self.ranking_scale * (-diff))[mask2].sum() if mask2.any() else rs.new_zeros(())
+            pair_count = (mask1.sum() + mask2.sum()).clamp_min(1)
+            ranking_loss = (r1 + r2) / pair_count
+        else:
+            ranking_loss = rs.new_zeros(())
+
+        return (likelihood_loss + self.ranking_weight * ranking_loss).to(orig_dtype)
+
+
+class SurvivalInfoNCELoss(nn.Module):
+    """Soft-label InfoNCE for survival:
+       - positives weighted by exp(-|Δt| / time_sigma)
+       - ignores censored-censored pairs
+    """
+    def __init__(self, temp=0.07, time_sigma=650.0, min_pairs=1e-6):
+        super().__init__()
+        self.temp = temp
+        self.time_sigma = time_sigma
+        self.min_pairs = min_pairs
+
+    def forward(self, feats, times, events):
+        B = feats.size(0)
+        if B < 2:
+            return feats.new_zeros(())
+
+        x = nn.functional.normalize(feats, p=2, dim=1)        # [B, D]
+        sim = (x @ x.t()) / max(self.temp, 1e-6)              # [B, B]
+        sim = sim - torch.diag_embed(torch.diag(sim))         # zero diagonal
+
+        t = times.view(-1, 1)
+        dt = torch.abs(t - t.t())
+        w_time = torch.exp(-dt / max(self.time_sigma, 1e-6))
+
+        e = (events > 0.5).float().view(-1, 1)
+        valid = (e + e.t()) > 0                                # drop censored–censored
+
+        w = w_time * valid
+        w = w - torch.diag_embed(torch.diag(w))
+        row_sum = w.sum(dim=1, keepdim=True).clamp_min(self.min_pairs)
+        targets = w / row_sum                                   # soft labels per row
+
+        logp = sim.log_softmax(dim=1)
+        loss = -(targets * logp).sum(dim=1).mean()
+        return loss
+
+
+# -------------------------
+# Data loader
+# -------------------------
+def load_and_prepare(
+    main_csv,
+    volumes_csv,
+    time_col="RFS",
+    event_col="Relapse",
+    num_cols=("Age","GTVp_mL","GTVn_mL","GTV_total_mL"),
+    cat_cols=("CenterID","Gender","Tobacco Consumption","Alcohol Consumption","Performance Status","Treatment","M-stage")
+):
+    df = pd.read_csv(main_csv, dtype={"PatientID": str})
+    v = pd.read_csv(volumes_csv, dtype={"PatientID": str})
+
+    keep = ["PatientID", "GTVp_mL", "GTVn_mL", "GTV_total_mL"]
+    for c in keep:
+        if c not in v.columns:
+            raise ValueError(f"{volumes_csv} missing column: {c}")
+
+    v = v[keep].copy()
+    for c in keep[1:]:
+        v[c] = pd.to_numeric(v[c], errors="coerce")
+
+    before = len(df)
+    df = df.merge(v, on="PatientID", how="inner")
+    after = len(df)
+    print(f"Merged volumes: kept {after}/{before} patients (dropped {before - after}).")
+
+    # fill volume NaNs with median
+    for c in ["GTVp_mL", "GTVn_mL", "GTV_total_mL"]:
+        df[c] = df[c].fillna(df[c].median())
+
+    # encode categoricals once
+    for c in cat_cols:
+        df[c] = pd.Categorical(df[c].fillna("Unknown"))
+        df[c] = df[c].cat.codes.astype(np.int64)
+
+    categories = [int(df[c].max() + 1) for c in cat_cols]
+    num_continuous = len(num_cols)
+
+    # numeric (unscaled)
+    X_num_np = df[list(num_cols)].apply(pd.to_numeric, errors="coerce").fillna(0).values.astype(np.float32)
+    X_cat = torch.tensor(df[list(cat_cols)].values, dtype=torch.long)
+    y_time = torch.tensor(pd.to_numeric(df[time_col], errors="coerce").fillna(0).values, dtype=torch.float32)
+    y_event = torch.tensor(pd.to_numeric(df[event_col], errors="coerce").fillna(0).values, dtype=torch.float32)
+
+    return df, X_cat, X_num_np, y_time, y_event, categories, num_continuous, list(num_cols), list(cat_cols)
+
+
+# -------------------------
+# Train once on ALL patients
+# -------------------------
+def train_full(
+    X_cat, X_num_np, y_time, y_event,
+    categories, num_continuous,
+    dim=192, depth=6, heads=8, attn_dropout=0.1, ff_dropout=0.1,
+    ranking_weight=0.2, ranking_scale=1.0,
+    lambda_contrast=0.0, contrast_temp=0.07, contrast_time_sigma=650.0,
+    lr=1e-3, weight_decay=0.0,
+    batch_size=64, max_epochs=50
+):
+    # scale numeric on ALL
+    scaler_num = StandardScaler()
+    X_num_scaled = scaler_num.fit_transform(X_num_np)
+    X_num = torch.tensor(X_num_scaled, dtype=torch.float32)
+
+    ds = TensorDataset(X_cat, X_num, y_time, y_event)
+    dl = DataLoader(ds, batch_size=batch_size, shuffle=True, num_workers=4, pin_memory=True, persistent_workers=True)
+
+    model = SurvivalModelClinical(
+        categories=categories,
+        num_continuous=num_continuous,
+        dim=dim, depth=depth, heads=heads,
+        attn_dropout=attn_dropout, ff_dropout=ff_dropout
+    ).to(device)
+
+    main_loss_fn = DeepHitLoss(ranking_weight=ranking_weight, ranking_scale=ranking_scale)
+    contrast_loss_fn = SurvivalInfoNCELoss(temp=contrast_temp, time_sigma=contrast_time_sigma).to(device)
+    optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scaler = amp.GradScaler('cuda', enabled=torch.cuda.is_available())
+
+    print(f"\n[Train] dim={dim}, depth={depth}, heads={heads}, attn_drop={attn_dropout}, ff_drop={ff_dropout}")
+    print(f"[Train] lr={lr}, wd={weight_decay}, bs={batch_size}, epochs={max_epochs}")
+    print(f"[Train] ranking_w={ranking_weight}, ranking_scale={ranking_scale}, lambda_contrast={lambda_contrast}")
+
+    model.train()
+    for epoch in range(1, max_epochs + 1):
+        running, batches = 0.0, 0
+        for Xc, Xn, yt, ye in dl:
+            Xc = Xc.to(device, non_blocking=True)
+            Xn = Xn.to(device, non_blocking=True)
+            yt = yt.to(device, non_blocking=True)
+            ye = ye.to(device, non_blocking=True)
+
+            if ye.sum().item() == 0:
+                continue
+
+            optimizer.zero_grad(set_to_none=True)
+            with amp.autocast('cuda', enabled=torch.cuda.is_available()):
+                if lambda_contrast > 0.0:
+                    risk, emb = model(Xc, Xn, return_embedding=True)
+                    loss_main = main_loss_fn(risk, yt, ye)
+                    loss_aux = contrast_loss_fn(emb, yt, ye)
+                    loss = loss_main + lambda_contrast * loss_aux
+                else:
+                    risk = model(Xc, Xn, return_embedding=False)
+                    loss = main_loss_fn(risk, yt, ye)
+
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+
+            running += float(loss.detach())
+            batches += 1
+
+        avg_loss = running / max(batches, 1)
+        print(f"  Epoch {epoch}/{max_epochs} - Loss: {avg_loss:.4f}")
+
+    model.eval()
+    return model, scaler_num
+
+
+# -------------------------
+# Save / Load bundle
+# -------------------------
+def save_bundle(path, bundle):
+    with open(path, "wb") as f:
+        pickle.dump(bundle, f)
+    print(f"[Saved] model bundle -> {path}")
+
+
+# -------------------------
+# Main
+# -------------------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data_csv", type=str, default="/Data/task_2/task_2/HECKTOR_2025_Training_Task_2.csv")
+    ap.add_argument("--vol_csv",  type=str, default="tumor_volumes.csv")
+    ap.add_argument("--model_out", type=str, default="clinvar_only.pkl")
+
+    # model + loss hparams
+    ap.add_argument("--dim", type=int, default=192)
+    ap.add_argument("--depth", type=int, default=6)
+    ap.add_argument("--heads", type=int, default=8)
+    ap.add_argument("--attn_dropout", type=float, default=0.1)
+    ap.add_argument("--ff_dropout", type=float, default=0.1)
+
+    ap.add_argument("--ranking_weight", type=float, default=0.2)
+    ap.add_argument("--ranking_scale", type=float, default=1.0)
+
+    ap.add_argument("--lambda_contrast", type=float, default=0.0)
+    ap.add_argument("--contrast_temp", type=float, default=0.07)
+    ap.add_argument("--contrast_time_sigma", type=float, default=650.0)
+
+    # optim/training
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--weight_decay", type=float, default=0.0)
+    ap.add_argument("--batch_size", type=int, default=64)
+    ap.add_argument("--epochs", type=int, default=50)
+    args = ap.parse_args()
+
+    print(f"Using device: {device}")
+    if torch.cuda.is_available():
+        print(f"GPU: {torch.cuda.get_device_name(0)}")
+
+    # load data
+    df, X_cat, X_num_np, y_time, y_event, categories, num_continuous, num_cols, cat_cols = load_and_prepare(
+        args.data_csv, args.vol_csv,
+        time_col="RFS",
+        event_col="Relapse",
+        num_cols=("Age","GTVp_mL","GTVn_mL","GTV_total_mL"),
+        cat_cols=("CenterID","Gender","Tobacco Consumption","Alcohol Consumption","Performance Status","Treatment","M-stage"),
+    )
+
+    # train once on ALL
+    model, scaler_num = train_full(
+        X_cat.to(device), X_num_np, y_time.to(device), y_event.to(device),
+        categories, num_continuous,
+        dim=args.dim, depth=args.depth, heads=args.heads,
+        attn_dropout=args.attn_dropout, ff_dropout=args.ff_dropout,
+        ranking_weight=args.ranking_weight, ranking_scale=args.ranking_scale,
+        lambda_contrast=args.lambda_contrast, contrast_temp=args.contrast_temp, contrast_time_sigma=args.contrast_time_sigma,
+        lr=args.lr, weight_decay=args.weight_decay,
+        batch_size=args.batch_size, max_epochs=args.epochs
+    )
+
+    # save bundle for later inference
+    bundle = {
+        "state_dict": model.state_dict(),
+        "categories": categories,
+        "num_continuous": num_continuous,
+        "num_cols": num_cols,
+        "cat_cols": cat_cols,
+        "scaler_num": scaler_num,
+        "hparams": {
+            "dim": args.dim, "depth": args.depth, "heads": args.heads,
+            "attn_dropout": args.attn_dropout, "ff_dropout": args.ff_dropout,
+            "ranking_weight": args.ranking_weight, "ranking_scale": args.ranking_scale,
+            "lambda_contrast": args.lambda_contrast, "contrast_temp": args.contrast_temp,
+            "contrast_time_sigma": args.contrast_time_sigma
+        }
+    }
+    save_bundle(args.model_out, bundle)
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+#python task2_prognosisclinvar.py \
+#  --data_csv /Data/task_2/task_2/HECKTOR_2025_Training_Task_2.csv \
+#  --vol_csv tumor_volumes.csv \
+#  --model_out clinvar_only.pkl \
+#  --lambda_contrast 0.5
+
+#or
+
+#python task2_prognosis_clinvar.py --data_csv /Data/task_2/task_2/HECKTOR_2025_Training_Task_2.csv --vol_csv tumor_volumes.csv --model_out clinvar_only.pkl --lambda_contrast 0.5

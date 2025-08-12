@@ -132,7 +132,8 @@ class DeepHitLoss(nn.Module):
         batch_size = len(survival_times)
         
         # Likelihood component
-        sorted_indices = torch.argsort(survival_times, descending=True)
+        #sorted_indices = torch.argsort(survival_times, descending=True)
+        sorted_indices = torch.argsort(survival_times)
         sorted_risk_scores = risk_scores[sorted_indices]
         sorted_events = event_indicators[sorted_indices]
         

@@ -1,0 +1,5 @@
+=== All configs sorted by mean C-index ===
+C=0.6362 | folds=['0.605', '0.597', '0.672', '0.657', '0.650'] | params={'dim': 64, 'depth': 4, 'heads': 4, 'attn_dropout': 0.1, 'ff_dropout': 0.1, 'ranking_weight': 0.1, 'ranking_scale': 1.0, 'lr': 0.001, 'batch_size': 64}
+
+Best C-index: 0.6362
+Best Params: {'dim': 64, 'depth': 4, 'heads': 4, 'attn_dropout': 0.1, 'ff_dropout': 0.1, 'ranking_weight': 0.1, 'ranking_scale': 1.0, 'lr': 0.001, 'batch_size': 64}
