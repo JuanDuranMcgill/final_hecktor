@@ -1,0 +1,2 @@
+=== Late Fusion results ===
+C=0.6805 | folds=['0.624', '0.708', '0.697', '0.660', '0.713'] | params={'dim': 192, 'depth': 6, 'heads': 8, 'attn_dropout': 0.1, 'ff_dropout': 0.1, 'lr': 0.0003, 'batch_size': 64, 'ranking_weight': 0.2, 'ranking_scale': 1.0}

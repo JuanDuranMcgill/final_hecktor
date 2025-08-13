@@ -1,372 +1,287 @@
 #!/usr/bin/env python3
 """
-Inference script for HECKTOR survival prediction using ensemble model.
-Usage: python inference_script.py --csv test_data.csv --input_path ./test_images --ensemble ensemble_model.pt --clinical_preprocessors  hecktor_cache_clinical_preprocessors.pkl 
+HECKTOR 2025 - Task 2 inference
+One-patient forward pass:
+  - loads PET + EHR from /input
+  - builds perc40 PET mask (union GTV) on-the-fly
+  - extracts PET radiomics (first-order + shape)
+  - encodes clinical features with cached preprocessors
+  - runs Late-Fusion FTTransformer model
+  - writes a single float to /output/rfs.json (anti-concordant risk)
 """
 
-import argparse
-import os
-import pandas as pd
+from __future__ import annotations
+import os, json, pickle, glob
+from pathlib import Path
 import numpy as np
 import torch
-import pickle
-from torch.utils.data import DataLoader
-from lifelines.utils import concordance_index
+import torch.nn as nn
+import SimpleITK as sitk
 
-# Import necessary components from training script
-from task2_prognosis import (
-    FusedFeatureExtractor, 
-    HecktorSurvivalDataset,
-    create_image_transforms,
-    find_image_path,
-    set_random_seed,
-    RANDOM_SEED)
+# ------------------------
+# Fixed I/O locations
+# ------------------------
+INPUT_DIR = Path("/input")
+OUTPUT_DIR = Path("/output")
 
-class InferenceModel:
-    """
-    Ensemble inference class that loads multiple fold models and combines predictions.
-    """
-    
-    def __init__(self, device=None):
-        self.device = device if device else torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        self.ensemble_data = None
-        self.fold_models = []
-        self.clinical_preprocessors = None
-    
-    def load_ensemble_from_single_file(self, ensemble_path):
-        """Load ensemble model from single file created by create_ensemble_file.py"""
-        
-        self.ensemble_data = torch.load(ensemble_path, map_location=self.device, weights_only=False)
-        
-        # Initialize feature extractors for each fold
-        self.fold_models = []
-        
-        for fold_data in self.ensemble_data['fold_models']:
-            fold_id = fold_data['fold_id']
-            weight = fold_data['weight']
-                        
-            # Create feature extractor
-            feature_extractor = FusedFeatureExtractor(
-                clinical_feature_dim=self.ensemble_data['clinical_feature_dim'],
-                feature_output_dim=self.ensemble_data['feature_output_dim']
-            ).to(self.device)
-            
-            # Load weights
-            feature_extractor.load_state_dict(fold_data['feature_extractor_state_dict'])
-            feature_extractor.eval()
-            
-            # Store fold model components
-            fold_model = {
-                'fold_id': fold_id,
-                'feature_extractor': feature_extractor,
-                'icare_model': fold_data['icare_model'],
-                'weight': weight
-            }
-            
-            self.fold_models.append(fold_model)
-    
-    def load_clinical_preprocessors(self, preprocessors_path):
-        """Load clinical preprocessing parameters used during training."""
-        if os.path.exists(preprocessors_path):
-            with open(preprocessors_path, 'rb') as f:
-                self.clinical_preprocessors = pickle.load(f)
-        else:
-            self.clinical_preprocessors = None
-    
-    def preprocess_test_clinical_data(self, dataframe):
-        """
-        Preprocess clinical data using the same parameters as training.
-        """
-        # All clinical features (same as training)
-        ALL_CLINICAL_FEATURES = [
-            "Age", "Gender", "Tobacco Consumption", "Alcohol Consumption", 
-            "Performance Status", "M-stage", "Treatment"
-        ]
-        
-        CATEGORICAL_FEATURES = [
-            "Gender", "Tobacco Consumption", "Alcohol Consumption", 
-            "Performance Status", "M-stage", "Treatment"
-        ]
-        
-        feature_subset = dataframe[ALL_CLINICAL_FEATURES].copy()
-        
-        # Handle Age using training parameters
-        age_median = self.clinical_preprocessors['age_median']
-        age_scaler = self.clinical_preprocessors['age_scaler']
-        
-        feature_subset["Age"] = feature_subset["Age"].fillna(age_median)
-        age_scaled = age_scaler.transform(feature_subset[["Age"]])
-        
-        # Handle categorical features
-        categorical_data = feature_subset[CATEGORICAL_FEATURES].copy()
-        for col in CATEGORICAL_FEATURES:
-            categorical_data[col] = categorical_data[col].fillna('Unknown')
-            categorical_data[col] = categorical_data[col].astype(str)
-        
-        # Apply one-hot encoding (same structure as training)
-        categorical_encoded = pd.get_dummies(
-            categorical_data, 
-            columns=CATEGORICAL_FEATURES,
-            prefix=CATEGORICAL_FEATURES,
-            dummy_na=False,
-            drop_first=False
+# where to find model + preprocessors inside the container
+RESOURCE_CANDIDATES = [
+    Path(os.environ.get("HECKTOR_RESOURCE_DIR", "/opt/model")),
+    Path("/resources"),
+    Path("resources"),
+]
+
+# ------------------------
+# FT-Transformer backbone
+# ------------------------
+try:
+    from tab_transformer_pytorch import FTTransformer
+except Exception as e:
+    raise RuntimeError("tab_transformer_pytorch must be installed in the container.") from e
+
+# ------------------------
+# Model (must match training)
+# ------------------------
+class LateFusionSurv(nn.Module):
+    def __init__(self, categories, n_num_clin, n_num_radio,
+                 dim=192, depth=6, heads=8, attn_dropout=0.1, ff_dropout=0.1):
+        super().__init__()
+        self.ft_clin = FTTransformer(
+            categories=categories, num_continuous=n_num_clin,
+            dim=dim, depth=depth, heads=heads,
+            attn_dropout=attn_dropout, ff_dropout=ff_dropout
         )
-        
-        # Ensure same feature structure as training
-        training_categorical_columns = [col for col in self.clinical_preprocessors['categorical_columns']]
-        
-        # Add missing columns with zeros (ensure they are numeric)
-        for col in training_categorical_columns:
-            if col not in categorical_encoded.columns:
-                categorical_encoded[col] = 0
-        
-        # Remove extra columns and reorder to match training
-        categorical_encoded = categorical_encoded[training_categorical_columns]
-        
-        # CRITICAL: Ensure all categorical features are numeric
-        categorical_encoded = categorical_encoded.astype(np.float32)
-        
-        # Process all patients
-        processed_features = {}
-        
-        for idx, row in dataframe.iterrows():
-            patient_id = row["PatientID"]
-            patient_row_idx = dataframe.index.get_loc(idx)
-            
-            age_features = age_scaled[patient_row_idx].flatten().astype(np.float32)
-            categorical_features = categorical_encoded.iloc[patient_row_idx].values.astype(np.float32)
-            
-            complete_features = np.concatenate([age_features, categorical_features]).astype(np.float32)
-            
-            # Verify no object types
-            if complete_features.dtype == np.object_:
-                # Convert any remaining object types to float
-                complete_features = complete_features.astype(np.float32)
-            
-            processed_features[patient_id] = complete_features
-        
-        return {
-            'features': processed_features,
-            'preprocessors': self.clinical_preprocessors
-        }
-    
-    def extract_features_from_fold(self, fold_model, data_loader):
-        """Extract features using a specific fold model."""
-        fold_model['feature_extractor'].eval()
-        all_features = []
-        
-        with torch.no_grad():
-            for images, clinical, *_ in data_loader:
-                images, clinical = images.to(self.device), clinical.to(self.device)
-                features = fold_model['feature_extractor'](images, clinical)
-                all_features.append(features.cpu().numpy())
-        
-        return np.vstack(all_features)
-    
-    def predict_ensemble(self, data_loader):
-        """
-        Make predictions using all fold models.
-        """     
-        all_fold_predictions = []
-        fold_weights = []
-        
-        # Get predictions from each fold
-        for fold_model in self.fold_models:
-            fold_id = fold_model['fold_id']
-            weight = fold_model['weight']
-            
-            # Extract features using this fold's feature extractor
-            features = self.extract_features_from_fold(fold_model, data_loader)
-            
-            # Get predictions using this fold's icare model
-            predictions = fold_model['icare_model'].predict(features)
-            
-            all_fold_predictions.append(predictions)
-            fold_weights.append(weight)
-        
-        # Convert to numpy arrays
-        all_fold_predictions = np.array(all_fold_predictions)  # [n_folds, n_samples]
-        fold_weights = np.array(fold_weights)
-        
-        # Combine predictions based on ensemble method
-        combination_method = self.ensemble_data['combination_method']
-        
-        if combination_method == "median":
-            final_predictions = np.median(all_fold_predictions, axis=0)
-        elif combination_method == "average":
-            final_predictions = np.mean(all_fold_predictions, axis=0)
-        elif combination_method == "weighted_average":
-            # Normalize weights
-            normalized_weights = fold_weights / np.sum(fold_weights)
-            final_predictions = np.average(all_fold_predictions, axis=0, weights=normalized_weights)
-        elif combination_method == "best_fold":
-            # Use the fold with highest weight
-            best_fold_idx = np.argmax(fold_weights)
-            final_predictions = all_fold_predictions[best_fold_idx]
-        else:
-            final_predictions = np.median(all_fold_predictions, axis=0)
-                
-        return final_predictions, all_fold_predictions
+        self.ft_radio = FTTransformer(
+            categories=[], num_continuous=n_num_radio,
+            dim=dim, depth=depth, heads=heads,
+            attn_dropout=attn_dropout, ff_dropout=ff_dropout
+        )
+        self.ln_c = nn.LayerNorm(dim); self.ln_r = nn.LayerNorm(dim)
+        self.head_clin  = nn.Linear(dim, 1)
+        self.head_radio = nn.Linear(dim, 1)
+        self.head_joint = nn.Sequential(
+            nn.Linear(dim*2, 128), nn.ReLU(), nn.Dropout(0.1), nn.Linear(128, 1)
+        )
+        self.gate = nn.Parameter(torch.tensor(0.0))  # α = sigmoid(g)
 
+    @torch.no_grad()
+    def forward(self, x_cat, x_num_c, x_num_r):
+        zc = self.ft_clin(x_cat, x_num_c, return_embedding=True)
+        B = x_num_r.size(0)
+        empty = torch.empty(B, 0, dtype=torch.long, device=x_num_r.device)
+        zr = self.ft_radio(empty, x_num_r, return_embedding=True)
+        zc = nn.functional.normalize(self.ln_c(zc), p=2, dim=1)
+        zr = nn.functional.normalize(self.ln_r(zr), p=2, dim=1)
+        rc = self.head_clin(zc).squeeze(-1)
+        rr = self.head_radio(zr).squeeze(-1)
+        alpha = torch.sigmoid(self.gate)
+        r_joint = self.head_joint(torch.cat([zc, zr], dim=1)).squeeze(-1)
+        risk = alpha*rr + (1-alpha)*rc + r_joint
+        return risk
 
-def load_and_preprocess_test_data(csv_path, input_path, clinical_preprocessors_path=None):
-    """
-    Load and preprocess test data following the exact same pipeline as training.
-    """
-    
-    # Load CSV
-    test_df = pd.read_csv(csv_path)
-    
-    # Check if survival outcome data is available
-    has_survival_data = 'RFS' in test_df.columns and 'Relapse' in test_df.columns
+# ------------------------
+# Radiomics (PET, perc40)
+# ------------------------
+from radiomics import featureextractor as _fe  # ensure pyradiomics is installed
 
-    # Set up image transforms (same as training)
-    image_transforms = create_image_transforms()
-    
-    # Load images
-    patient_images = {}
-    failed_loads = []
-    
-    for idx, row in test_df.iterrows():
-        patient_id = row["PatientID"]
-        
-        try:
-            ct_path = find_image_path(patient_id, "CT", [input_path])
-            pet_path = find_image_path(patient_id, "PT", [input_path])
-            
-            transformed_data = image_transforms({"ct": ct_path, "pet": pet_path})
-            combined_image = torch.cat([transformed_data["ct"], transformed_data["pet"]], dim=0)
-            patient_images[patient_id] = combined_image
-            
-        except Exception as e:
-            failed_loads.append(patient_id)
-    
-    # Remove failed loads
-    if failed_loads:
-        test_df = test_df[~test_df["PatientID"].isin(failed_loads)]
-        
-    # Initialize ensemble for preprocessing
-    ensemble = InferenceModel()
-    if clinical_preprocessors_path:
-        ensemble.load_clinical_preprocessors(clinical_preprocessors_path)
-    
-    # Process clinical features
-    clinical_features = ensemble.preprocess_test_clinical_data(test_df)
-    
-    # Handle survival data
-    survival_outcomes = {}
-    for idx, row in test_df.iterrows():
-        patient_id = row["PatientID"]
-        if patient_id in patient_images:
-            if has_survival_data:
-                # Use actual survival data
-                survival_outcomes[patient_id] = {
-                    'time': float(row["RFS"]),
-                    'event': int(row["Relapse"])
-                }
-    
-    # Package data
-    test_dataset_cache = {
-        'images': patient_images,
-        'clinical_features': clinical_features,
-        'survival_data': survival_outcomes,
-        'dataframe': test_df[test_df["PatientID"].isin(patient_images.keys())],
-        'has_survival_data': has_survival_data
-    }
-    
-    return test_dataset_cache
+SUV_CAP = 20.0
+GAUSS_SIGMA = 1.0
+KEEP_COMPONENTS = 3
 
-def run_inference(csv_path, input_path, ensemble_path,
-                 clinical_preprocessors_path=None, batch_size=4):
-    """
-    Complete inference pipeline.
-    """
-    set_random_seed(RANDOM_SEED)
-    
-    # Load and preprocess test data
-    test_data = load_and_preprocess_test_data(
-        csv_path=csv_path,
-        input_path=input_path,
-        clinical_preprocessors_path=clinical_preprocessors_path
+def _find_first(path: Path) -> Path:
+    hits = []
+    for ext in ("*.nii.gz","*.nii","*.mha","*.tif","*.tiff"):
+        hits += glob.glob(str(path / ext))
+    if not hits:
+        raise FileNotFoundError(f"No image files found in {path}")
+    return Path(hits[0])
+
+def load_pet_image() -> sitk.Image:
+    pet_dir = INPUT_DIR / "images" / "pet"
+    return sitk.ReadImage(str(_find_first(pet_dir)))
+
+def build_union_mask_from_pet(pet_img: sitk.Image) -> sitk.Image:
+    pet = sitk.Cast(pet_img, sitk.sitkFloat32)
+    pet = sitk.Clamp(pet, lowerBound=0.0, upperBound=SUV_CAP)
+    if GAUSS_SIGMA > 0:
+        pet = sitk.SmoothingRecursiveGaussian(pet, GAUSS_SIGMA)
+
+    arr = sitk.GetArrayFromImage(pet)
+    suvmax = float(np.max(arr)) if arr.size else 0.0
+    thr = 0.40 * max(suvmax, 1e-6)  # 40% of SUVmax
+    mask = pet > thr
+
+    cc = sitk.ConnectedComponent(mask)
+    stats = sitk.LabelShapeStatisticsImageFilter(); stats.Execute(cc)
+    labels = sorted(stats.GetLabels(), key=lambda l: stats.GetPhysicalSize(l), reverse=True)
+    keep = sitk.Image(mask.GetSize(), sitk.sitkUInt8); keep.CopyInformation(mask)
+    for lbl in labels[:KEEP_COMPONENTS]:
+        keep = keep | sitk.Cast(cc == lbl, sitk.sitkUInt8)
+    keep = sitk.BinaryMorphologicalClosing(keep, [1,1,1])
+    return sitk.Cast(keep>0, sitk.sitkUInt8)
+
+def make_pet_extractor() -> _fe.RadiomicsFeatureExtractor:
+    cfg = dict(
+        imageType={"Original": {}},
+        setting={
+            "resampledPixelSpacing": [3, 3, 3],
+            "interpolator": "sitkBSpline",
+            "padDistance": 5,
+            "binWidth": 0.8,
+            "resegmentRange": [0, 20],
+            "force2D": False
+        },
+        featureClass={"firstorder": {}, "shape": {}}
     )
-    
-    # Get patient IDs in order
-    test_patient_ids = list(test_data['images'].keys())
-    
-    # Create dataset and dataloader
-    test_dataset = HecktorSurvivalDataset(test_data, test_patient_ids)
-    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
-        
-    # Load ensemble model
-    ensemble = InferenceModel()
-    ensemble.load_ensemble_from_single_file(ensemble_path)
-    
-    # Make predictions
-    print("\nRunning inference...")
-    final_predictions, all_fold_predictions = ensemble.predict_ensemble(test_loader)
-    
-    # Calculate C-index if survival data is available
-    c_index = None
-    if test_data['has_survival_data']:
-        
-        # Extract true survival outcomes
-        true_times = []
-        true_events = []
-        
-        for patient_id in test_patient_ids:
-            survival_data = test_data['survival_data'][patient_id]
-            true_times.append(survival_data['time'])
-            true_events.append(survival_data['event'])
-        
-        true_times = np.array(true_times)
-        true_events = np.array(true_events)
-        
-        # Calculate C-index (negative predictions because we want higher risk = lower survival)
-        print(f"True times: {true_times}")
-        print(f"True events: {true_events}")
-        print(f"Final predictions: {final_predictions}")
-        c_index = concordance_index(true_times, -final_predictions, true_events)
-        
-        print(f"C-index: {c_index:.4f}")
-        
-    return c_index
+    return _fe.RadiomicsFeatureExtractor(**cfg)
 
-def main():
-    parser = argparse.ArgumentParser(description="HECKTOR survival prediction inference")
-    
-    parser.add_argument("--csv", required=True,
-                       help="Path to test CSV file with patient data")
-    parser.add_argument("--input_path", required=True,
-                       help="Directory containing test images (CT and PET)")
-    parser.add_argument("--ensemble", required=True,
-                       help="Path to ensemble model file (.pt)")
-    parser.add_argument("--clinical_preprocessors", required=True, 
-                       help="Path to clinical preprocessors file (optional)")
-    parser.add_argument("--batch_size", type=int, default=1,
-                       help="Batch size for inference")
-    
-    args = parser.parse_args()
-    
-    # Validate inputs
-    if not os.path.exists(args.csv):
-        raise FileNotFoundError(f"CSV file not found: {args.csv}")
-    
-    if not os.path.exists(args.input_path):
-        raise FileNotFoundError(f"Images directory not found: {args.input_path}")
-    
-    if not os.path.exists(args.ensemble):
-        raise FileNotFoundError(f"Ensemble model not found: {args.ensemble}")
-    
-    if not os.path.exists(args.clinical_preprocessors):
-        raise FileNotFoundError(f"Clinical Preprocessors not found: {args.clinical_preprocessors}")
-    
-    c_index = run_inference(
-            csv_path=args.csv,
-            input_path=args.input_path,
-            ensemble_path=args.ensemble,
-            clinical_preprocessors_path=args.clinical_preprocessors,
-            batch_size=args.batch_size
-    )
+def clean_feats(d: dict) -> dict:
+    out = {}
+    for k, v in d.items():
+        if isinstance(k, str) and "diagnostics" in k.lower():
+            continue
+        if isinstance(v, (np.floating, np.integer)):
+            v = v.item()
+        out[k] = float(v) if isinstance(v, (int, float, np.floating, np.integer)) else v
+    return out
+
+# ------------------------
+# Clinical helpers
+# ------------------------
+CLIN_CATS = [
+    "CenterID", "Gender", "Tobacco Consumption", "Alcohol Consumption",
+    "Performance Status", "Treatment", "M-stage"
+]
+CLIN_NUMS = ["Age"]
+
+def load_ehr_json() -> dict:
+    with open(INPUT_DIR / "ehr.json", "r") as f:
+        return json.load(f)
+
+def apply_cat_maps(ehr: dict, cat_maps: dict) -> np.ndarray:
+    codes = []
+    for col in CLIN_CATS:
+        v = ehr.get(col, "Unknown")
+        mapping = cat_maps.get(col, {})
+        unk = mapping.get("__unknown__", 0)
+        codes.append(int(mapping.get(str(v), mapping.get(v, unk))))
+    return np.array(codes, dtype=np.int64)
+
+def apply_age_scaler(ehr: dict, scaler) -> np.ndarray:
+    age = float(ehr.get("Age", 0))
+    if scaler is not None:
+        age = scaler.transform(np.array([[age]], dtype=np.float32))[0,0]
+    return np.array([age], dtype=np.float32)
+
+def center_code_from_ehr(ehr: dict, cat_maps: dict) -> int:
+    mapping = cat_maps.get("CenterID", {})
+    unk = mapping.get("__unknown__", 0)
+    v = ehr.get("CenterID", "Unknown")
+    return int(mapping.get(str(v), mapping.get(v, unk)))
+
+def standardize_radiomics_per_center(x_radio: np.ndarray, center_code: int, center_stats: dict) -> np.ndarray:
+    # expects shapes: mean/std vectors for the radio feature order
+    if not center_stats:
+        return x_radio
+    if str(center_code) in center_stats:
+        mean = np.array(center_stats[str(center_code)]["mean"], dtype=np.float32)
+        std  = np.array(center_stats[str(center_code)]["std"], dtype=np.float32)
+    elif center_code in center_stats:
+        mean = np.array(center_stats[center_code]["mean"], dtype=np.float32)
+        std  = np.array(center_stats[center_code]["std"], dtype=np.float32)
+    else:
+        mean = np.array(center_stats.get("global_mean", np.zeros_like(x_radio)), dtype=np.float32)
+        std  = np.array(center_stats.get("global_std",  np.ones_like(x_radio)), dtype=np.float32)
+    std = np.clip(std, 1e-8, None)
+    return (x_radio - mean) / std
+
+# ------------------------
+# Resource loading
+# ------------------------
+def find_resource(name: str) -> Path:
+    for base in RESOURCE_CANDIDATES:
+        p = base / name
+        if p.exists():
+            return p
+    raise FileNotFoundError(f"Could not find resource {name} in {RESOURCE_CANDIDATES}")
+
+def load_resources():
+    model_path = find_resource("ensemble_model.pt")
+    prep_path  = find_resource("hecktor_cache_clinical_preprocessors.pkl")
+
+    with open(prep_path, "rb") as f:
+        preps = pickle.load(f)
+    # expected keys (as saved during training):
+    # cat_maps, age_scaler, center_stats, radio_feature_order, categories_meta, n_num_radio
+    cat_maps = preps.get("cat_maps", {})
+    age_scaler = preps.get("age_scaler", None)
+    center_stats = preps.get("center_stats", {})
+    radio_feature_order = preps.get("radio_feature_order", None)
+    categories_meta = preps.get("categories_meta", None)
+    n_num_radio = preps.get("n_num_radio", None)
+
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    # Build a dummy model to load weights
+    if categories_meta is None:
+        # fallback: infer number of categories from cat_maps maxima +1
+        cats = [max([int(v) for k,v in m.items() if k != "__unknown__"], default=0) + 1 for m in (cat_maps.get(c, {}) for c in CLIN_CATS)]
+    else:
+        cats = categories_meta
+    if n_num_radio is None and radio_feature_order is not None:
+        n_num_radio = len(radio_feature_order)
+
+    model = LateFusionSurv(categories=cats, n_num_clin=len(CLIN_NUMS), n_num_radio=n_num_radio).to(device)
+    sd = torch.load(model_path, map_location=device)
+    model.load_state_dict(sd, strict=True)
+    model.eval()
+    return model, device, cat_maps, age_scaler, center_stats, radio_feature_order
+
+# ------------------------
+# Main
+# ------------------------
+def run():
+    # 1) Load resources
+    model, device, cat_maps, age_scaler, center_stats, radio_order = load_resources()
+
+    # 2) Load inputs
+    ehr = load_ehr_json()
+    pet_img = load_pet_image()
+    mask = build_union_mask_from_pet(pet_img)
+
+    # 3) Extract PET radiomics
+    extractor = make_pet_extractor()
+    feats = clean_feats(extractor.execute(pet_img, mask, label=1))
+    # keep only the order used in training
+    if radio_order is None:
+        # conservative: take PET_* keys sorted
+        radio_keys = sorted([k for k in feats.keys() if isinstance(k, str)])
+    else:
+        radio_keys = radio_order
+    x_radio = np.array([float(feats[k]) for k in radio_keys], dtype=np.float32)
+
+    # 4) Clinical encoding
+    x_cat  = apply_cat_maps(ehr, cat_maps)              # (7,)
+    x_age  = apply_age_scaler(ehr, age_scaler)          # (1,)
+    center_code = center_code_from_ehr(ehr, cat_maps)
+
+    # 5) Per-center standardize radiomics
+    x_radio_std = standardize_radiomics_per_center(x_radio, center_code, center_stats)
+
+    # 6) Torch tensors (batch=1)
+    Xc = torch.tensor(x_cat[None, :], dtype=torch.long, device=device)
+    Xn_c = torch.tensor(x_age[None, :], dtype=torch.float32, device=device)
+    Xn_r = torch.tensor(x_radio_std[None, :], dtype=torch.float32, device=device)
+
+    # 7) Forward
+    with torch.no_grad():
+        risk = model(Xc, Xn_c, Xn_r).squeeze().item()
+
+    # 8) Write single-float JSON (anti-concordant risk)
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    with open(OUTPUT_DIR / "rfs.json", "w") as f:
+        json.dump(float(risk), f, indent=2)
+
+    return 0
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run())
